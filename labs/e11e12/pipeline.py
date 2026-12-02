@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import uuid
@@ -54,20 +55,21 @@ def snapshot(repo, revision, dest, logs):
     command(['git','clone','--no-hardlinks','--no-checkout',str(repo),str(dest)], repo, logs/(dest.name+'-clone.log'))
     command(['git','checkout','--detach',sha], dest, logs/(dest.name+'-checkout.log'))
     # E8-E10 profile; fail early instead of silently ignoring other targets.
-    names = {p.name for p in dest.glob('*.c')}
-    if names != {'main.c','helper.c'} or not (dest/'config.h').is_file():
-        raise Failure('UNSUPPORTED_PROJECT', 'Expected main.c/helper.c/config.h and explicit Make rules')
+    names = {p.name for p in dest.rglob('*.c')}
+    makefiles = [n for n in ('Makefile','makefile','GNUmakefile') if (dest/n).is_file()]
+    if not names or not makefiles:
+        raise Failure('UNSUPPORTED_PROJECT', 'Expected at least one .c source and a Makefile')
     return sha
 
-def full(project, folder):
+def full(project, folder, build_command='make app'):
     from buildchecker.fullcheck import full_check
-    report = full_check(project, folder)
+    report = full_check(project, folder, build_command=build_command)
     if report.get('status') != 'SUCCEEDED':
         raise Failure('FULL_CHECK_FAILED', str(report.get('error', report.get('error_code'))))
     return report
 
 def normalized(findings):
-    return sorted((f['type'],f['target'],f['dependency']) for f in findings if f['target'] in ('main.o','helper.o'))
+    return sorted((f['type'],f['target'],f['dependency']) for f in findings if f['target'].endswith('.o'))
 
 def execute(request, out, job_id=None):
     job_id = job_id or 'job-'+uuid.uuid4().hex
@@ -86,6 +88,7 @@ def execute(request, out, job_id=None):
         return envelope
     try:
         mode=request['mode']
+        build_cmd=request.get('build_command','make app')
         if mode not in ('e11-a','e11-b','e12'):
             raise Failure('INVALID_REQUEST','Unknown mode')
         repo=Path(request['repo']).resolve()
@@ -98,15 +101,23 @@ def execute(request, out, job_id=None):
         if mode in ('e11-b','e12'):
             from draft.autobuild import auto_build
             candidate=Path(request['candidate']).resolve()
+            if not (target/'Dockerfile.broken').is_file():
+                alt=candidate.parent/'Dockerfile.broken'
+                if alt.is_file():
+                    shutil.copyfile(alt,target/'Dockerfile.broken')
+                    save(out/'draft-overlay.json',{'schema_version':'e11e12-1','source':str(alt),
+                        'destination':'target-project/Dockerfile.broken',
+                        'reason':'project has no Dockerfile.broken; injected from candidate directory'})
             draft=auto_build(target,candidate,out/'draft-build',request.get('expected_output','1'),timeout=request.get('build_timeout',600))
             if draft['status']!='SUCCEEDED':
                 raise Failure('DRAFT_FAILED',draft.get('error','Inspect draft-build logs'))
             stage('draft',target_sha,draft,[out/'draft-build/result.json'])
         if mode in ('e11-a','e12'):
-            base_full=full(base,out/'baseline-full')
+            base_full=full(base,out/'baseline-full',build_cmd)
             old=scan(base)
             edges=json.loads((out/'baseline-full/actual-graph.json').read_text())
-            projected={t:sorted({e['dependency'] for e in edges if e['target']==t}) for t in ('main.o','helper.o')}
+            proj_targets=sorted({e['target'] for e in edges if e['target'].endswith('.o')})
+            projected={t:sorted({e['dependency'] for e in edges if e['target']==t}) for t in proj_targets}
             if projected != old['actual']:
                 raise Failure('GRAPH_MISMATCH','BuildChecker baseline differs from GCC observations')
             old['actual']=projected
@@ -115,7 +126,7 @@ def execute(request, out, job_id=None):
             check_envelope(baseline,base_sha,'full-check')
             current=scan(target,old)
             save(out/'incremental-report.json',current)
-            reference=full(target,out/'target-full')
+            reference=full(target,out/'target-full',build_cmd)
             if normalized(reference['findings']) != normalized(current['findings']):
                 raise Failure('FINDINGS_MISMATCH','Incremental/full object-target findings differ')
             md_envelope=stage('incremental-check',target_sha,current,[out/'incremental-report.json',out/'target-full/findings.json'])
@@ -146,10 +157,15 @@ def execute(request, out, job_id=None):
             patchfile=out/'candidate.patch';patchfile.write_text(diff,encoding='utf-8')
             save(out/'repair-plan.json',edits)
             stage('repair',target_sha,{'edits':edits,'input_report':artifact(out/(md_envelope['kind']+'.json'),out,job_id)},[patchfile,out/'repair-plan.json'])
-            verdict=validate(target,patchfile,out/'validation')
+            verdict=validate(target,patchfile,out/'validation',
+                build_command=build_cmd,
+                run_command=request.get('run_command','./app'),
+                expected_output=request.get('expected_output','1'),
+                header_file=request.get('header_file','config.h'),
+                header_change_output=request.get('header_change_output','2'))
             if not verdict['accepted']:
                 raise Failure('REPAIR_REJECTED',str(verdict))
-            final=full(target,out/'final-full')
+            final=full(target,out/'final-full',build_cmd)
             if any(f['type']=='MISSING' for f in final['findings']):
                 (target/'Makefile').write_bytes(before)
                 raise Failure('RECHECK_FAILED','MD remains; working-copy declaration restored')
