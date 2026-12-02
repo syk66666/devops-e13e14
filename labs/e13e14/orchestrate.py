@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -53,7 +54,9 @@ def snapshot(repo, revision, target, logs):
     command(['git', 'clone', '--no-hardlinks', '--no-checkout', str(repo), str(target)], repo,
             logs / (target.name + '-clone.log'))
     command(['git', 'checkout', '--detach', head], target, logs / (target.name + '-checkout.log'))
-    if {p.name for p in target.glob('*.c')} != {'main.c', 'helper.c'} or not (target / 'config.h').is_file():
+    names = {p.name for p in target.rglob('*.c')}
+    makefiles = [n for n in ('Makefile', 'makefile', 'GNUmakefile') if (target / n).is_file()]
+    if not names or not makefiles:
         raise ValueError('Unsupported teaching project profile')
     return head
 
@@ -92,8 +95,16 @@ def execute(request, out):
     save(out / 'request.json', request)
 
     def payload(project, folder, **extra):
-        return {'project': container_path(project), 'out': container_path(folder),
-                'job_id': job, 'trace_id': trace, **extra}
+        base = {'project': container_path(project), 'out': container_path(folder),
+                'job_id': job, 'trace_id': trace,
+                'build_command': request.get('build_command', 'make app'),
+                'run_command': request.get('run_command', './app'),
+                'expected_output': request.get('expected_output', '1'),
+                'header_file': request.get('header_file', 'config.h')}
+        if 'header_change_output' in request:
+            base['header_change_output'] = request['header_change_output']
+        base.update(extra)
+        return base
 
     def stage(name, commit, data):
         item = {'name': name, 'commit': commit, 'job_id': job, 'trace_id': trace, 'status': 'SUCCEEDED', 'data': data}
@@ -108,6 +119,16 @@ def execute(request, out):
         base_sha = snapshot(repo, request['base'], base, logs)
         target_sha = snapshot(repo, request['target'], target, logs)
         result.update(base_commit=base_sha, target_commit=target_sha)
+
+        # 与 pipeline.execute 同口径：项目内无 Dockerfile.broken 时从 candidate 同目录注入并留痕
+        if not (target / 'Dockerfile.broken').is_file():
+            alt = candidate.parent / 'Dockerfile.broken'
+            if alt.is_file():
+                shutil.copyfile(alt, target / 'Dockerfile.broken')
+                save(out / 'draft-overlay.json', {
+                    'source': str(alt),
+                    'destination': 'target-project/Dockerfile.broken',
+                    'reason': 'project has no Dockerfile.broken; injected from candidate directory'})
 
         drafted = call('draft', payload(target, out / 'draft-build',
                                         candidate=container_path(candidate),
