@@ -1,4 +1,6 @@
 """E8-E10 teaching profile: explicit C/Make rules, GCC dependency observation."""
+import shlex
+import posixpath
 import argparse, csv, difflib, json, re, shutil, subprocess, time
 from pathlib import Path
 
@@ -31,35 +33,117 @@ def commit(p, msg):
     run(['git','add','.'],p); run(['git','commit','-m',msg],p)
     return run(['git','rev-parse','HEAD'],p).strip()
 
+def _makefile(p):
+    for n in ('Makefile','makefile','GNUmakefile'):
+        f=p/n
+        if f.is_file(): return f,f.read_text(encoding='utf-8',errors='replace')
+    raise ValueError('NO_MAKEFILE')
+
+def _variables(text):
+    v={}
+    for m in re.finditer(r'^([A-Za-z_]\w*)\s*(\+?:?=)\s*(.*)$',text,re.M):
+        name,op,val=m[1],m[2],m[3].strip()
+        if op=='+=': v[name]=(v.get(name,'')+' '+val).strip()
+        elif op=='?=': v.setdefault(name,val)
+        else: v[name]=val
+    return v
+
+def _expand(s,v,depth=8):
+    for _ in range(depth):
+        n=re.sub(r'\$[({](\w+)[)}]',lambda x:v.get(x[1],x[0]),s)
+        if n==s: break
+        s=n
+    return s
+
+def _explicit_rules(text,v):
+    rules={}
+    for m in re.finditer(r'^([^\s:#=][^:=#]*?)\s*:\s*([^=\n]*)$',text,re.M):
+        tgt=m[1].strip()
+        if not tgt or tgt.startswith('.') or '%' in tgt: continue
+        rules[tgt]=_expand(m[2],v)
+    return rules
+
+def _pattern_deps(text,v):
+    m=re.search(r'^%\.o\s*:\s*([^=\n]*)$',text,re.M)
+    return _expand(m[1],v).split() if m else None
+
+def _object_targets(p,text,v,rules):
+    # 从默认目标（Makefile 第一条规则）递归展开依赖链，只收真正参与构建的 .o
+    order=[]
+    for m in re.finditer(r'^([^\s:#=][^:=#]*?)\s*:',text,re.M):
+        t=m[1].strip()
+        if not t or t.startswith('.') or '%' in t: continue
+        order.append(t)
+    objs=set()
+    if order:
+        seen=set(); stack=[order[0]]
+        while stack:
+            t=stack.pop()
+            if t in seen: continue
+            seen.add(t)
+            if t.endswith('.o'): objs.add(t); continue
+            for d in _expand(rules.get(t,''),v).split():
+                if d.startswith('$') or d.startswith('-'): continue
+                stack.append(d)
+    if objs: return sorted(objs)
+    # 兜底 1：显式 .o 规则
+    objs.update(t for t in rules if t.endswith('.o'))
+    if objs: return sorted(objs)
+    # 兜底 2：模式规则 + 所有 .c
+    if _pattern_deps(text,v) is not None:
+        for c in sorted(p.rglob('*.c')):
+            rel=c.relative_to(p).as_posix()
+            if 'src/' not in rel and '/' in rel: continue
+            objs.add(rel[:-2]+'.o')
+    if not objs: raise ValueError('NO_OBJECT_TARGETS')
+    return sorted(objs)
+
 def declarations(p):
-    text=(p/'Makefile').read_text()
-    variables=dict(re.findall(r'^(\w+)\s*=\s*(.*)$',text,re.M))
-    graph={}
-    for target in ['main.o','helper.o']:
-        m=re.search(r'^'+re.escape(target)+r': ([^\n]*)$',text,re.M)
-        if not m: raise ValueError('UNSUPPORTED_RULE '+target)
-        dep=m[1]
-        for _ in range(8):
-            dep=re.sub(r'\$\((\w+)\)',lambda x:variables.get(x[1],x[0]),dep)
-        if '$' in dep or '%' in dep or '|' in dep: raise ValueError('UNSUPPORTED_DECLARATION')
-        graph[target]=sorted(set(dep.split()))
-    return graph,variables.get('CFLAGS','')
+    _mf,text=_makefile(p); v=_variables(text); rules=_explicit_rules(text,v)
+    pat=_pattern_deps(text,v); graph={}
+    for t in _object_targets(p,text,v,rules):
+        if t in rules:
+            dep=rules[t]
+            if '$' in dep or '%' in dep or '|' in dep: raise ValueError('UNSUPPORTED_DECLARATION '+t)
+            graph[t]=sorted(set(dep.split()))
+        elif pat is not None:
+            src=t[:-2]+'.c'; deps=[]
+            for d in pat:
+                if d=='%.c': deps.append(src)
+                elif '%' in d: deps.append(d.replace('%',t[:-2]))
+                else: deps.append(d)
+            graph[t]=sorted(set(deps))
+        else:
+            raise ValueError('UNSUPPORTED_RULE '+t)
+    flags=(v.get('CFLAGS','')+' '+v.get('CPPFLAGS','')).strip()
+    return graph,flags
+
+def _norm_dep(dep, source):
+    dep = dep.strip()
+    if not dep:
+        return dep
+    n = posixpath.normpath(dep)
+    if not n.startswith('..'):
+        return n
+    return posixpath.normpath(posixpath.join(posixpath.dirname(source), dep))
 
 def scan(p, old=None):
     start=time.perf_counter(); declared,flags=declarations(p)
-    if flags not in ['-O0','-O1','-O0 -DMODE=1']: raise ValueError('UNSUPPORTED_FLAGS')
-    # Conservative invalidation: all local preprocessor lines, source set and recipes.
-    files={x.name:x.read_text() for x in sorted(p.glob('*')) if x.suffix in ['.c','.h']}
+    inc=[t for t in flags.split() if t.startswith('-I') or t.startswith('-D') or t.startswith('-U')]
+    files={str(x.relative_to(p)):x.read_text(encoding='utf-8',errors='replace') for x in sorted(p.rglob('*')) if x.suffix in ['.c','.h']}
     key={'directives':{n:[l for l in t.splitlines() if l.lstrip().startswith('#')] for n,t in files.items()},
-         'recipes':[l for l in (p/'Makefile').read_text().splitlines() if l.startswith('\t')],
+         'recipes':[l for l in _makefile(p)[1].splitlines() if l.startswith('\t')],
          'flags':flags,'compiler':run(['gcc','--version'],p).splitlines()[0]}
     actual={}; refreshed=[]; reused=[]
-    for target,source in [('main.o','main.c'),('helper.o','helper.c')]:
+    for target in sorted(declared):
+        srcs=[d for d in declared[target] if d.endswith('.c')]
+        if not srcs: raise ValueError('NO_SOURCE '+target)
+        source=srcs[0]
         if old and old['key']==key and target in old['actual']:
             actual[target]=old['actual'][target]; reused.append(target)
         else:
-            output=run(['gcc',*flags.split(),'-MM','-MT',target,source],p)
-            actual[target]=sorted(set(output.replace('\\\n',' ').split(':',1)[1].split()))
+            output=run(['gcc',*inc,'-MM','-MG','-MT',target,source],p)
+            actual[target]=sorted({_norm_dep(d,source) for d in output.replace('\\\n',' ').split(':',1)[1].split()})
             refreshed.append(target)
     findings=[]
     for t in actual:
@@ -75,42 +159,72 @@ def scan(p, old=None):
 
 def patch(p,report):
     if report['commit']!=run(['git','rev-parse','HEAD'],p).strip(): raise ValueError('STALE_REPORT')
-    original=(p/'Makefile').read_text(); changed=original; edits=[]
+    _mf,original=_makefile(p); changed=original; edits=[]
+    declared,_flags=declarations(p)
+    by_target={}
     for f in report['findings']:
         if f['type']!='MISSING': continue
         t,d=f['target'],f['dependency']
         if not re.fullmatch(r'[\w./-]+',d) or '..' in Path(d).parts or Path(d).is_absolute(): raise ValueError('UNSAFE_PATH')
         if not (p/d).is_file(): raise ValueError('MISSING_INPUT')
+        if d in declared.get(t,[]): continue
+        by_target.setdefault(t,[]).append(d)
+    for t in sorted(by_target):
+        deps=sorted(set(by_target[t]))
         m=re.search(r'^'+re.escape(t)+r': (.*)$',changed,re.M)
-        if not m: raise ValueError('UNSUPPORTED_TARGET')
-        raw=m[1]; macros=re.findall(r'\$\((\w+)\)',raw)
-        if raw.strip()==('$(%s)'%macros[0] if macros else ''):
-            name=macros[0]; vm=re.search(r'^'+name+r' = (.*)$',changed,re.M)
-            if not vm: raise ValueError('UNSUPPORTED_MACRO')
-            changed=changed[:vm.end()]+ ' '+d+changed[vm.end():]; style='macro'
+        if m:
+            raw=m[1]; macros=re.findall(r'\$\((\w+)\)',raw)
+            if raw.strip()==('$(%s)'%macros[0] if macros else ''):
+                name=macros[0]; vm=re.search(r'^'+name+r' = (.*)$',changed,re.M)
+                if not vm: raise ValueError('UNSUPPORTED_MACRO')
+                changed=changed[:vm.end()]+' '+' '.join(deps)+changed[vm.end():]; style='macro'
+            else:
+                changed=changed[:m.end()]+' '+' '.join(deps)+changed[m.end():]; style='mixed' if macros else 'direct'
         else:
-            changed=changed[:m.end()]+' '+d+changed[m.end():]; style='mixed' if macros else 'direct'
-        edits.append({'target':t,'dependency':d,'style':style})
+            existing=declared.get(t,[])
+            all_deps=sorted(set(existing)|set(deps))
+            if not changed.endswith('\n'): changed+='\n'
+            changed+=''.join([t+': '+' '.join(all_deps)+'\n']); style='appended'
+        for d in deps: edits.append({'target':t,'dependency':d,'style':style})
     diff=''.join(difflib.unified_diff(original.splitlines(True),changed.splitlines(True),fromfile='a/Makefile',tofile='b/Makefile'))
     return diff,edits
 
-def validate(p, patchfile, evidence, fail_test=False):
+def validate(p, patchfile, evidence, fail_test=False, build_command='make app',
+             run_command='./app', expected_output='1', header_file='config.h',
+             header_change_output='2'):
     evidence.mkdir(parents=True); before=(p/'Makefile').read_bytes()
-    sandbox=evidence/'sandbox'; shutil.copytree(p,sandbox,ignore=shutil.ignore_patterns('.git','*.o','app'))
+    ignore=shutil.ignore_patterns('.git','*.o','app','fzy')
+    sandbox=evidence/'sandbox'; shutil.copytree(p,sandbox,ignore=ignore)
     run(['git','init','-b','main'],sandbox)
     run(['git','config','user.name','ValidationSandbox'],sandbox)
     run(['git','config','user.email','fixture@localhost'],sandbox)
     commit(sandbox,'sandbox input')
     checks={}; error=None
+    build=shlex.split(build_command) if isinstance(build_command,str) else list(build_command)
+    exec_cmd=['sh','-c',run_command] if isinstance(run_command,str) else list(run_command)
     try:
         run(['git','apply','--check',str(patchfile.resolve())],sandbox); checks['patch_applies']=True
         run(['git','apply',str(patchfile.resolve())],sandbox)
-        log=run(['make','clean'],sandbox)+run(['make','app'],sandbox);(evidence/'build.log').write_text(log);checks['build']=True
-        output=run(['./app'],sandbox).strip(); checks['test']=output==('99' if fail_test else '1')
-        # Real header-change build checks the originally broken incremental behavior.
-        time.sleep(1.05); (sandbox/'config.h').write_text('#define VALUE 2\n')
-        (evidence/'incremental.log').write_text(run(['make','app'],sandbox))
-        checks['header_change']=run(['./app'],sandbox).strip()=='2'
+        log=run(['make','clean'],sandbox)+run(build,sandbox);(evidence/'build.log').write_text(log);checks['build']=True
+        output=run(exec_cmd,sandbox).strip(); checks['test']=output==('99' if fail_test else expected_output)
+        time.sleep(1.05)
+        if header_change_output is not None:
+            # Course-sample mode: change VALUE and expect the program output to follow.
+            (sandbox/'config.h').write_text('#define VALUE 2\n')
+            (evidence/'incremental.log').write_text(run(build,sandbox))
+            checks['header_change']=run(exec_cmd,sandbox).strip()=='2'
+        else:
+            # Generic mode: touching a declared header must rebuild its object file.
+            hf=sandbox/header_file
+            obj=hf.with_suffix('.o')
+            if hf.is_file() and obj.is_file():
+                m0=obj.stat().st_mtime
+                hf.write_text(hf.read_text(encoding='utf-8',errors='replace')+'\n')
+                (evidence/'incremental.log').write_text(run(build,sandbox))
+                checks['header_change']=obj.stat().st_mtime>m0
+            else:
+                (evidence/'incremental.log').write_text('header_change skipped: %s or %s missing\n'%(header_file,obj.name))
+                checks['header_change']=False
         recheck=scan(sandbox); save(evidence/'recheck.json',recheck)
         checks['no_missing']=not any(f['type']=='MISSING' for f in recheck['findings'])
     except (ValueError,subprocess.TimeoutExpired) as ex: error=str(ex)
