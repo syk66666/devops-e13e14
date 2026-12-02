@@ -1,4 +1,11 @@
 # Four separate runtime processes. Set E14_ROOT and E14_IMAGE before use.
+# CI 适配：容器以 root 运行、而 checkout 文件属主是 runner，git 会报 dubious ownership。
+# 用 GIT_CONFIG_* 环境变量全局放行 safe.directory（Git >= 2.31）。
+x-gitenv: &gitenv
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: safe.directory
+  GIT_CONFIG_VALUE_0: "*"
+
 x-common: &common
   image: ${E14_IMAGE:?set E14_IMAGE}
   pull_policy: never
@@ -25,6 +32,7 @@ services:
   buildchecker:
     <<: *common
     environment:
+      <<: *gitenv
       E14_ROLE: buildchecker
       PYTHONDONTWRITEBYTECODE: "1"
     command: ["python3", "labs/e13e14/service.py"]
@@ -34,6 +42,7 @@ services:
   echecker:
     <<: *common
     environment:
+      <<: *gitenv
       E14_ROLE: echecker
       PYTHONDONTWRITEBYTECODE: "1"
     command: ["python3", "labs/e13e14/service.py"]
@@ -42,6 +51,7 @@ services:
   draft:
     <<: *common
     environment:
+      <<: *gitenv
       E14_ROLE: draft
       PYTHONDONTWRITEBYTECODE: "1"
     command: ["python3", "labs/e13e14/service.py"]
@@ -53,6 +63,7 @@ services:
   mdfixer:
     <<: *common
     environment:
+      <<: *gitenv
       E14_ROLE: mdfixer
       PYTHONDONTWRITEBYTECODE: "1"
     command: ["python3", "labs/e13e14/service.py"]
