@@ -47,7 +47,7 @@ def run(data):
             raise ValueError('DRAFT_' + result['status'] + ': ' + str(result.get('error')))
         return {'status': 'SUCCEEDED', 'result': result, 'artifact': str(out / 'result.json')}
     if ROLE == 'buildchecker':
-        result = full_check(project, out)
+        result = full_check(project, out, build_command=data.get('build_command', 'make app'))
         if result['status'] != 'SUCCEEDED':
             raise ValueError('BUILDCHECKER_' + result['status'] + ': ' + str(result.get('error')))
         return {'status': 'SUCCEEDED', 'result': result, 'artifact': str(out / 'findings.json')}
@@ -57,8 +57,9 @@ def run(data):
         target_findings = local(data['target_findings'])
         old = scan(base)
         graph = json.loads(baseline_graph.read_text())
+        obj_targets = sorted({e['target'] for e in graph if str(e['target']).endswith('.o')})
         projected = {t: sorted({e['dependency'] for e in graph if e['target'] == t})
-                     for t in ('main.o', 'helper.o')}
+                     for t in obj_targets}
         if old['actual'] != projected:
             raise ValueError('Baseline BuildChecker/GCC graph mismatch')
         old['actual'] = projected
@@ -95,7 +96,13 @@ def run(data):
         candidate = out / 'candidate.patch'
         candidate.write_text(diff, encoding='utf-8')
         save(out / 'repair-plan.json', edits)
-        verdict = validate(project, candidate, out / 'validation')
+        vargs = dict(build_command=data.get('build_command', 'make app'),
+                     run_command=data.get('run_command', './app'),
+                     expected_output=data.get('expected_output', '1'),
+                     header_file=data.get('header_file', 'config.h'))
+        if 'header_change_output' in data:
+            vargs['header_change_output'] = data['header_change_output']
+        verdict = validate(project, candidate, out / 'validation', **vargs)
         if not verdict['accepted']:
             raise ValueError('Patch rejected: ' + str(verdict))
         return {'status': 'SUCCEEDED', 'patch': str(candidate),
